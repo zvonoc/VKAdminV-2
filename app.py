@@ -17,31 +17,43 @@ from aiohttp import web
 
 load_dotenv()
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-TELEGRAM_CHAT_ID = int(os.getenv("TELEGRAM_CHAT_ID"))
-
 # Порт сервера: локально удобен 8080, на Amvera должен совпадать с containerPort
 PORT = int(os.getenv("PORT", "80"))
 
-# Собираем список групп из .env: ключ — ID группы
+# Собираем группы из .env: перебираем все переменные вида VK_TOKEN_<ИМЯ>.
+# ИМЯ может быть любым: VIRTUAL, PETERSBURG, MOSCOW, 1, 2, 3...
+PREFIX = "VK_TOKEN_"
+SUFFIXES = sorted(
+    {key[len(PREFIX):] for key in os.environ if key.startswith(PREFIX) and len(key) > len(PREFIX)}
+)
+
+# Для каждой группы — свой бот и свой чат.
+# TELEGRAM_CHAT_ID_<ИМЯ> — персональный чат группы.
+# Если персонального нет, используется общий TELEGRAM_CHAT_ID (fallback).
 GROUPS = {}
-i = 1
-while True:
-    token = os.getenv(f"VK_TOKEN_{i}")
-    if not token:
-        break
-    group_id = int(os.getenv(f"VK_GROUP_ID_{i}"))
-    GROUPS[group_id] = {
+for suffix in SUFFIXES:
+    token = os.getenv(f"VK_TOKEN_{suffix}")
+    group_id = os.getenv(f"VK_GROUP_ID_{suffix}")
+    if not token or not group_id:
+        print(f"[!] Для VK_TOKEN_{suffix} нет VK_GROUP_ID_{suffix} — пропускаю")
+        continue
+    chat_id = os.getenv(f"TELEGRAM_CHAT_ID_{suffix}") or os.getenv("TELEGRAM_CHAT_ID")
+    tg_token = os.getenv(f"TELEGRAM_TOKEN_{suffix}")
+    if not chat_id or not tg_token:
+        print(f"[!] Для {suffix} нет TELEGRAM_TOKEN_{suffix} или chat_id — пропускаю")
+        continue
+    GROUPS[int(group_id)] = {
+        "name": suffix,
         "token": token,
-        "confirm": os.getenv(f"VK_CONFIRM_TOKEN_{i}") or "",
-        "secret": os.getenv(f"VK_SECRET_{i}") or "",
+        "confirm": os.getenv(f"VK_CONFIRM_TOKEN_{suffix}") or "",
+        "secret": os.getenv(f"VK_SECRET_{suffix}") or "",
+        "tg_token": tg_token,
+        "chat_id": int(chat_id),
+        "bot": None,  # создаётся лениво
     }
-    i += 1
 
 _vk_sessions = {}
 _group_names = {}
-
-bot: Bot | None = None
 
 
 def get_vk(group_id):
@@ -52,7 +64,17 @@ def get_vk(group_id):
     return _vk_sessions[group_id]
 
 
-async def tg_call(func, **params):
+def get_bot(cfg):
+    """Лениво создаёт Telegram-бота для конкретной группы."""
+    if cfg["bot"] is None:
+        cfg["bot"] = Bot(
+            token=cfg["tg_token"],
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+    return cfg["bot"]
+
+
+async def tg_call(bot, func, **params):
     """Вызов метода Telegram с обработкой лимитов и ошибок."""
     while True:
         try:
@@ -158,13 +180,13 @@ def collect_media(vk, attachments):
     return photos, other
 
 
-async def send_text(text):
+async def send_text(bot, chat_id, text):
     # Telegram принимает до 4096 символов на сообщение
     for i in range(0, len(text), 4000):
-        await tg_call(bot.send_message, chat_id=TELEGRAM_CHAT_ID, text=text[i:i + 4000])
+        await tg_call(bot, bot.send_message, chat_id=chat_id, text=text[i:i + 4000])
 
 
-async def send_media(caption, photo_urls):
+async def send_media(bot, chat_id, caption, photo_urls):
     """Отправляет медиа с подписью."""
     async with aiohttp.ClientSession() as session:
         for start in range(0, len(photo_urls), 10):
@@ -186,13 +208,13 @@ async def send_media(caption, photo_urls):
             cap = caption if start == 0 else None
             if len(downloaded) == 1:
                 # Telegram не принимает альбом из одного фото
-                await tg_call(bot.send_photo, chat_id=TELEGRAM_CHAT_ID,
+                await tg_call(bot, bot.send_photo, chat_id=chat_id,
                               photo=FSInputFile(downloaded[0]), caption=cap)
             else:
                 media = [InputMediaPhoto(media=FSInputFile(p)) for p in downloaded]
                 if cap:
                     media[0].caption = cap
-                await tg_call(bot.send_media_group, chat_id=TELEGRAM_CHAT_ID, media=media)
+                await tg_call(bot, bot.send_media_group, chat_id=chat_id, media=media)
 
             for p in downloaded:
                 p.unlink(missing_ok=True)
@@ -244,34 +266,34 @@ def build_message_caption(vk, group_id, msg):
     return "\n".join(lines), photos
 
 
-async def deliver(caption, photos, text):
+async def deliver(bot, chat_id, caption, photos, text):
     """Два сообщения: сначала медиа со всей информацией, потом текст."""
     if photos:
-        await send_media(caption, photos)
+        await send_media(bot, chat_id, caption, photos)
     else:
-        await send_text(caption)
+        await send_text(bot, chat_id, caption)
     if text:
-        await send_text("📝 Текст:\n\n" + text)
+        await send_text(bot, chat_id, "📝 Текст:\n\n" + text)
 
 
-async def post_message(vk, group_id, obj):
+async def post_message(bot, chat_id, vk, group_id, obj):
     caption, photos = build_wall_caption(vk, group_id, obj, is_comment=False)
-    await deliver(caption, photos, obj.get("text", ""))
+    await deliver(bot, chat_id, caption, photos, obj.get("text", ""))
 
 
-async def comment_message(vk, group_id, obj):
+async def comment_message(bot, chat_id, vk, group_id, obj):
     caption, photos = build_wall_caption(vk, group_id, obj, is_comment=True)
-    await deliver(caption, photos, obj.get("text", ""))
+    await deliver(bot, chat_id, caption, photos, obj.get("text", ""))
 
 
-async def message_message(vk, group_id, obj):
+async def message_message(bot, chat_id, vk, group_id, obj):
     # В новых версиях API сообщение вложено в ключ "message"
     msg = obj.get("message", obj)
     caption, photos = build_message_caption(vk, group_id, msg)
-    await deliver(caption, photos, msg.get("text", ""))
+    await deliver(bot, chat_id, caption, photos, msg.get("text", ""))
 
 
-async def user_event(vk, group_id, etype, obj):
+async def user_event(bot, chat_id, vk, group_id, etype, obj):
     """События подписчиков: вступил/вышел/разрешил или запретил сообщения."""
     group_name = get_group_name(vk, group_id)
     user_id = obj.get("user_id")
@@ -286,7 +308,7 @@ async def user_event(vk, group_id, etype, obj):
     }
     head, _ = texts.get(etype, ("👤 <b>Событие</b>", None))
     caption = f"{head} в группе {esc(group_name)}\n👤 {esc(author)}\n👤 Профиль: {link}"
-    await deliver(caption, [], "")
+    await deliver(bot, chat_id, caption, [], "")
 
 
 async def handle_event(cfg, event):
@@ -294,15 +316,17 @@ async def handle_event(cfg, event):
     etype = event.get("type")
     obj = event.get("object", {})
     vk = get_vk(group_id)
+    bot = get_bot(cfg)
+    chat_id = cfg["chat_id"]
 
     if etype == "wall_post_new":
-        await post_message(vk, group_id, obj)
+        await post_message(bot, chat_id, vk, group_id, obj)
     elif etype == "wall_reply_new":
-        await comment_message(vk, obj.get("owner_id", group_id), obj)
+        await comment_message(bot, chat_id, vk, obj.get("owner_id", group_id), obj)
     elif etype == "message_new":
-        await message_message(vk, group_id, obj)
+        await message_message(bot, chat_id, vk, group_id, obj)
     elif etype in ("group_join", "group_leave", "message_allow", "message_deny"):
-        await user_event(vk, group_id, etype, obj)
+        await user_event(bot, chat_id, vk, group_id, etype, obj)
 
 
 async def vk_callback(request):
@@ -337,10 +361,6 @@ async def vk_callback(request):
 
 
 async def main():
-    global bot
-    bot = Bot(token=TELEGRAM_TOKEN,
-              default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-
     app = web.Application()
     app.router.add_post("/callback", vk_callback)
 
@@ -348,11 +368,15 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"[OK] Callback-сервер слушает порт {PORT}. Группы: {', '.join(map(str, GROUPS))}")
+
+    print(f"[OK] Callback-сервер слушает порт {PORT}. Групп: {len(GROUPS)}")
+    for gid, cfg in GROUPS.items():
+        print(f"  {cfg['name']}: ВК {gid} -> бот ...{cfg['tg_token'][-6:]} -> чат {cfg['chat_id']}")
 
     await asyncio.Event().wait()  # держим сервер живым навсегда
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
