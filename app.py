@@ -1,6 +1,10 @@
 import asyncio
+import hashlib
 import html
+import json
 import os
+import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -12,13 +16,21 @@ from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import FSInputFile, InputMediaPhoto
+from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo
 from aiohttp import web
 
 load_dotenv()
 
 # Порт сервера: локально удобен 8080, на Amvera должен совпадать с containerPort
 PORT = int(os.getenv("PORT", "80"))
+
+# Настройки опроса правок постов (в Callback API ВК нет события wall_post_edit,
+# поэтому правки ловим фоновым опросом wall.get)
+EDIT_POLL_SECONDS = int(os.getenv("EDIT_POLL_SECONDS", "300"))
+EDIT_POLL_DEPTH = int(os.getenv("EDIT_POLL_DEPTH", "20"))
+
+# Лимит Telegram на размер загружаемого файла
+MAX_TG_UPLOAD_BYTES = 49 * 1024 * 1024
 
 # Собираем группы из .env: перебираем все переменные вида VK_TOKEN_<ИМЯ>.
 # ИМЯ может быть любым: VIRTUAL, PETERSBURG, MOSCOW, 1, 2, 3...
@@ -54,6 +66,12 @@ for suffix in SUFFIXES:
 
 _vk_sessions = {}
 _group_names = {}
+
+# Кэш правок постов: (group_id, post_id) -> {"edited": ts, "hash": md5}
+_edit_cache = {}
+
+# Дедупликация вебхуков: ВК при сбоях повторяет запросы, один пост может прийти дважды
+_seen_events = {}
 
 
 def get_vk(group_id):
@@ -132,12 +150,24 @@ def photo_url(vk, photo):
     return best.get("url")
 
 
-def video_url(vk, video):
+def video_file_url(vk, video):
+    """Прямая ссылка на mp4-файл (из поля files) или пустая строка.
+
+    Прямые файлы ВК отдаёт не для всех роликов: для некоторых доступен
+    только player — такое видео уедет ссылкой, это ограничение API.
+    """
     try:
         key = video.get("access_key", "")
         vid = f"{video['owner_id']}_{video['id']}" + (f"_{key}" if key else "")
         items = vk.video.get(videos=vid, count=1)["items"]
-        return items[0].get("player", "") if items else ""
+        if not items:
+            return ""
+        files = items[0].get("files") or {}
+        # от лучшего качества к худшему
+        for q in ("mp4_1080", "mp4_720", "mp4_480", "mp4_360", "mp4_240"):
+            if files.get(q):
+                return files[q]
+        return ""
     except Exception:
         return ""
 
@@ -154,7 +184,12 @@ def doc_url(vk, doc):
 
 
 def collect_media(vk, attachments):
-    photos, other = [], []
+    """Возвращает (фото, видео_с_прямой_ссылкой, прочее).
+
+    Видео с прямой mp4-ссылкой едет в медиагруппу как InputMediaVideo;
+    если файла нет (только player) — уходит ссылкой в блок «Медиа и ссылки».
+    """
+    photos, videos, other = [], [], []
     for att in attachments or []:
         t = att.get("type")
         o = att.get(t) or {}
@@ -167,9 +202,13 @@ def collect_media(vk, attachments):
             if imgs:
                 photos.append(imgs[-1]["url"])
         elif t == "video":
-            url = video_url(vk, o)
-            if url:
-                other.append(("🎬 Видео", url))
+            direct = video_file_url(vk, o)
+            if direct:
+                videos.append(direct)
+            else:
+                player = o.get("player", "")
+                title = o.get("title", "видео")
+                other.append(("🎬 " + title, player))
         elif t == "doc":
             url = doc_url(vk, o)
             other.append(("📄 " + o.get("title", "документ"), url))
@@ -177,46 +216,112 @@ def collect_media(vk, attachments):
             other.append(("🎵 Аудио: " + o.get("artist", "") + " — " + o.get("title", ""), ""))
         elif t == "link":
             other.append(("🔗 " + o.get("title", "ссылка"), o.get("url", "")))
-    return photos, other
+    return photos, videos, other
+
+
+def split_text(text, limit=4000):
+    """Режет длинный текст по границе абзаца/слова, не задевая HTML-теги."""
+    parts = []
+    while len(text) > limit:
+        cut = limit
+        lt = text.rfind("<", 0, limit)
+        gt = text.rfind(">", 0, limit)
+        if lt > gt:
+            # не задеть незакрытый тег
+            cut = lt
+        else:
+            nl = text.rfind("\n", 0, limit)
+            sp = text.rfind(" ", 0, limit)
+            if nl < limit // 2 and sp < limit // 2:
+                cut = limit
+            elif nl > sp:
+                cut = nl
+            else:
+                cut = sp
+        parts.append(text[:cut])
+        text = text[cut:].lstrip()
+    parts.append(text)
+    return parts
 
 
 async def send_text(bot, chat_id, text):
     # Telegram принимает до 4096 символов на сообщение
-    for i in range(0, len(text), 4000):
-        await tg_call(bot, bot.send_message, chat_id=chat_id, text=text[i:i + 4000])
+    for part in split_text(text):
+        await tg_call(bot, bot.send_message, chat_id=chat_id, text=part)
 
 
-async def send_media(bot, chat_id, caption, photo_urls):
-    """Отправляет медиа с подписью."""
+async def send_media(bot, chat_id, caption, items):
+    """Отправляет фото и видео одной медиагруппой (чанками по 10).
+
+    items — список кортежей ("photo", url) или ("video", url).
+    Файлы скачиваются во временные файлы с уникальными именами, чтобы
+    одновременные события не затирали друг друга.
+    """
     async with aiohttp.ClientSession() as session:
-        for start in range(0, len(photo_urls), 10):
-            chunk = photo_urls[start:start + 10]
+        for start in range(0, len(items), 10):
+            chunk = items[start:start + 10]
             downloaded = []
-            for i, url in enumerate(chunk):
+            for kind, url in chunk:
                 try:
-                    async with session.get(url) as r:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=300)) as r:
+                        if r.status != 200:
+                            print(f"[!] Скачивание {kind} не удалось: HTTP {r.status}")
+                            continue
                         data = await r.read()
-                except Exception:
+                except Exception as e:
+                    print(f"[!] Ошибка скачивания {kind}: {e}")
                     continue
-                path = Path(f"ph{i}.jpg")
-                path.write_bytes(data)
-                downloaded.append(path)
+                if not data or len(data) > MAX_TG_UPLOAD_BYTES:
+                    if data:
+                        print(f"[!] Файл {kind} слишком большой ({len(data)} байт), пропускаю")
+                    continue
+                ext = ".jpg" if kind == "photo" else ".mp4"
+                fd, tmp = tempfile.mkstemp(prefix="vkmedia_", suffix=ext)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                downloaded.append((kind, Path(tmp)))
 
             if not downloaded:
                 continue
 
             cap = caption if start == 0 else None
-            if len(downloaded) == 1:
-                # Telegram не принимает альбом из одного фото
-                await tg_call(bot, bot.send_photo, chat_id=chat_id,
-                              photo=FSInputFile(downloaded[0]), caption=cap)
-            else:
-                media = [InputMediaPhoto(media=FSInputFile(p)) for p in downloaded]
+            sent = False
+
+            if len(downloaded) > 1:
+                media = []
+                for kind, p in downloaded:
+                    if kind == "photo":
+                        media.append(InputMediaPhoto(media=FSInputFile(p)))
+                    else:
+                        media.append(InputMediaVideo(media=FSInputFile(p)))
                 if cap:
                     media[0].caption = cap
-                await tg_call(bot, bot.send_media_group, chat_id=chat_id, media=media)
+                sent = await tg_call(bot, bot.send_media_group, chat_id=chat_id, media=media) is not None
 
-            for p in downloaded:
+            if not sent:
+                if len(downloaded) == 1:
+                    kind, p = downloaded[0]
+                    if kind == "photo":
+                        await tg_call(bot, bot.send_photo, chat_id=chat_id,
+                                      photo=FSInputFile(p), caption=cap)
+                    else:
+                        await tg_call(bot, bot.send_video, chat_id=chat_id,
+                                      video=FSInputFile(p), caption=cap,
+                                      supports_streaming=True)
+                else:
+                    # фолбэк: если альбом не собрался, шлём по одному
+                    print("[!] Медиагруппа не отправилась, шлю по одному")
+                    for j, (kind, p) in enumerate(downloaded):
+                        c = cap if j == 0 else None
+                        if kind == "photo":
+                            await tg_call(bot, bot.send_photo, chat_id=chat_id,
+                                          photo=FSInputFile(p), caption=c)
+                        else:
+                            await tg_call(bot, bot.send_video, chat_id=chat_id,
+                                          video=FSInputFile(p), caption=c,
+                                          supports_streaming=True)
+
+            for _, p in downloaded:
                 p.unlink(missing_ok=True)
 
 
@@ -238,7 +343,7 @@ def build_wall_caption(vk, group_id, obj, is_comment=False):
     """Шапка для постов и комментариев: инфа сверху, ссылки внизу."""
     group_name = get_group_name(vk, group_id)
     author = get_author(vk, obj.get("from_id"))
-    photos, other = collect_media(vk, obj.get("attachments"))
+    photos, videos, other = collect_media(vk, obj.get("attachments"))
 
     if is_comment:
         lines = [f"💬 <b>Комментарий в группе {esc(group_name)}</b>",
@@ -247,7 +352,7 @@ def build_wall_caption(vk, group_id, obj, is_comment=False):
         lines = [f"📢 <b>{esc(group_name)}</b>",
                  f"👤 Автор: {esc(author)}"]
     _links_block(lines, is_comment, obj, other)
-    return "\n".join(lines), photos
+    return "\n".join(lines), photos, videos
 
 
 def build_message_caption(vk, group_id, msg):
@@ -255,7 +360,7 @@ def build_message_caption(vk, group_id, msg):
     group_name = get_group_name(vk, group_id)
     from_id = msg.get("from_id")
     author = get_author(vk, from_id)
-    photos, other = collect_media(vk, msg.get("attachments"))
+    photos, videos, other = collect_media(vk, msg.get("attachments"))
 
     lines = [
         f"✉️ <b>Сообщение в группе {esc(group_name)}</b>",
@@ -263,13 +368,14 @@ def build_message_caption(vk, group_id, msg):
         f"👤 Профиль: https://vk.com/id{from_id}",
     ]
     _links_block(lines, is_comment=False, obj={}, other=other)
-    return "\n".join(lines), photos
+    return "\n".join(lines), photos, videos
 
 
-async def deliver(bot, chat_id, caption, photos, text):
-    """Два сообщения: сначала медиа со всей информацией, потом текст."""
-    if photos:
-        await send_media(bot, chat_id, caption, photos)
+async def deliver(bot, chat_id, caption, photos, videos, text):
+    """Сначала медиа со всей информацией, потом текст."""
+    items = [("photo", u) for u in photos] + [("video", u) for u in videos]
+    if items:
+        await send_media(bot, chat_id, caption, items)
     else:
         await send_text(bot, chat_id, caption)
     if text:
@@ -277,20 +383,22 @@ async def deliver(bot, chat_id, caption, photos, text):
 
 
 async def post_message(bot, chat_id, vk, group_id, obj):
-    caption, photos = build_wall_caption(vk, group_id, obj, is_comment=False)
-    await deliver(bot, chat_id, caption, photos, obj.get("text", ""))
+    caption, photos, videos = build_wall_caption(vk, group_id, obj, is_comment=False)
+    await deliver(bot, chat_id, caption, photos, videos, obj.get("text", ""))
 
 
-async def comment_message(bot, chat_id, vk, group_id, obj):
-    caption, photos = build_wall_caption(vk, group_id, obj, is_comment=True)
-    await deliver(bot, chat_id, caption, photos, obj.get("text", ""))
+async def comment_message(bot, chat_id, vk, group_id, obj, is_edit=False):
+    caption, photos, videos = build_wall_caption(vk, group_id, obj, is_comment=True)
+    if is_edit:
+        caption = "✏️ <b>Комментарий обновлён</b>\n\n" + caption
+    await deliver(bot, chat_id, caption, photos, videos, obj.get("text", ""))
 
 
 async def message_message(bot, chat_id, vk, group_id, obj):
     # В новых версиях API сообщение вложено в ключ "message"
     msg = obj.get("message", obj)
-    caption, photos = build_message_caption(vk, group_id, msg)
-    await deliver(bot, chat_id, caption, photos, msg.get("text", ""))
+    caption, photos, videos = build_message_caption(vk, group_id, msg)
+    await deliver(bot, chat_id, caption, photos, videos, msg.get("text", ""))
 
 
 async def user_event(bot, chat_id, vk, group_id, etype, obj):
@@ -301,14 +409,119 @@ async def user_event(bot, chat_id, vk, group_id, etype, obj):
     link = f"https://vk.com/id{user_id}"
 
     texts = {
-        "group_join": ("👥 <b>Новый подписчик</b>", None),
-        "group_leave": ("👋 <b>Подписчик вышел</b>", None),
-        "message_allow": ("✅ <b>Разрешил сообщения</b>", None),
-        "message_deny": ("🚫 <b>Запретил сообщения</b>", None),
+        "group_join": "👥 <b>Новый подписчик</b>",
+        "group_leave": "👋 <b>Подписчик вышел</b>",
+        "message_allow": "✅ <b>Разрешил сообщения</b>",
+        "message_deny": "🚫 <b>Запретил сообщения</b>",
     }
-    head, _ = texts.get(etype, ("👤 <b>Событие</b>", None))
+    head = texts.get(etype, "👤 <b>Событие</b>")
     caption = f"{head} в группе {esc(group_name)}\n👤 {esc(author)}\n👤 Профиль: {link}"
-    await deliver(bot, chat_id, caption, [], "")
+    await deliver(bot, chat_id, caption, [], [], "")
+
+
+def event_fingerprint(event):
+    """Идентификатор события для дедупликации; None — если сравнить нельзя."""
+    etype = event.get("type")
+    obj = event.get("object", {})
+    payload = {"g": event.get("group_id"), "t": etype}
+    if etype == "wall_post_new":
+        if obj.get("owner_id") is None or obj.get("id") is None:
+            return None
+        payload["o"] = f"{obj.get('owner_id')}_{obj.get('id')}"
+    elif etype in ("wall_reply_new", "wall_reply_edit"):
+        if obj.get("owner_id") is None or obj.get("id") is None:
+            return None
+        payload["o"] = f"{obj.get('owner_id')}_{obj.get('id')}"
+    elif etype == "message_new":
+        m = obj.get("message", obj)
+        payload["o"] = m.get("id") or m.get("random_id") or f"{m.get('from_id')}_{m.get('date')}"
+        if not payload["o"]:
+            return None
+    elif etype in ("group_join", "group_leave", "message_allow", "message_deny"):
+        if obj.get("user_id") is None:
+            return None
+        payload["o"] = obj.get("user_id")
+    else:
+        return None
+    return hashlib.md5(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def is_duplicate(event):
+    """Глушит повтор вебхука в течение часа."""
+    fp = event_fingerprint(event)
+    if fp is None:
+        return False
+    now = time.time()
+    for k, ts in list(_seen_events.items()):
+        if now - ts > 3600:
+            del _seen_events[k]
+    if fp in _seen_events:
+        return True
+    _seen_events[fp] = now
+    return False
+
+
+def sync_fetch_wall(vk, group_id, depth):
+    """Синхронный запрос последних постов (выполняется в отдельном потоке)."""
+    gid = abs(group_id)
+    try:
+        # filter="all" — ловим и посты группы, и посты участников
+        return vk.wall.get(owner_id=-gid, count=depth, filter="all").get("items", [])
+    except Exception as e:
+        print(f"[!] Ошибка wall.get для {group_id}: {e}")
+        return []
+
+
+def _post_state(post):
+    edited = post.get("edited") or 0
+    text_hash = hashlib.md5((post.get("text") or "").encode()).hexdigest()
+    return edited, text_hash
+
+
+async def scan_group_edits(cfg, vk, group_id, announce):
+    """Сравнивает состояние постов с кэшем; при изменении шлёт обновлённый пост."""
+    items = await asyncio.to_thread(sync_fetch_wall, vk, group_id, EDIT_POLL_DEPTH)
+    for post in items:
+        pid = post.get("id")
+        if not pid:
+            continue
+        key = (group_id, pid)
+        edited, th = _post_state(post)
+        prev = _edit_cache.get(key)
+        if prev is None:
+            # первое знакомство с постом — только запоминаем
+            _edit_cache[key] = {"edited": edited, "hash": th}
+            continue
+        changed = (edited and edited != prev["edited"]) or (not edited and th != prev["hash"])
+        _edit_cache[key].update(edited=edited, hash=th)
+        if changed and announce:
+            bot = get_bot(cfg)
+            try:
+                caption, photos, videos = build_wall_caption(vk, group_id, post, is_comment=False)
+                caption = "✏️ <b>Пост обновлён</b>\n\n" + caption
+                await deliver(bot, cfg["chat_id"], caption, photos, videos, post.get("text", ""))
+            except Exception:
+                traceback.print_exc()
+
+
+async def edit_poller():
+    """Фоновый опрос стены на правки постов."""
+    # первичный проход: запоминаем текущее состояние без отправки
+    for group_id, cfg in GROUPS.items():
+        try:
+            vk = get_vk(group_id)
+            await scan_group_edits(cfg, vk, group_id, announce=False)
+        except Exception:
+            traceback.print_exc()
+
+    while True:
+        await asyncio.sleep(EDIT_POLL_SECONDS)
+        for group_id, cfg in GROUPS.items():
+            try:
+                vk = get_vk(group_id)
+                await scan_group_edits(cfg, vk, group_id, announce=True)
+            except Exception:
+                traceback.print_exc()
 
 
 async def handle_event(cfg, event):
@@ -323,6 +536,8 @@ async def handle_event(cfg, event):
         await post_message(bot, chat_id, vk, group_id, obj)
     elif etype == "wall_reply_new":
         await comment_message(bot, chat_id, vk, obj.get("owner_id", group_id), obj)
+    elif etype == "wall_reply_edit":
+        await comment_message(bot, chat_id, vk, obj.get("owner_id", group_id), obj, is_edit=True)
     elif etype == "message_new":
         await message_message(bot, chat_id, vk, group_id, obj)
     elif etype in ("group_join", "group_leave", "message_allow", "message_deny"):
@@ -352,7 +567,8 @@ async def vk_callback(request):
         return web.Response(status=403, text="forbidden")
 
     try:
-        await handle_event(cfg, data)
+        if not is_duplicate(data):
+            await handle_event(cfg, data)
     except Exception:
         traceback.print_exc()
 
@@ -372,6 +588,10 @@ async def main():
     print(f"[OK] Callback-сервер слушает порт {PORT}. Групп: {len(GROUPS)}")
     for gid, cfg in GROUPS.items():
         print(f"  {cfg['name']}: ВК {gid} -> бот ...{cfg['tg_token'][-6:]} -> чат {cfg['chat_id']}")
+    print(f"[OK] Опрос правок постов: каждые {EDIT_POLL_SECONDS} сек, глубина {EDIT_POLL_DEPTH}")
+
+    # фоновая задача опроса правок
+    asyncio.create_task(edit_poller())
 
     await asyncio.Event().wait()  # держим сервер живым навсегда
 
