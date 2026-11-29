@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import traceback
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import aiohttp
@@ -31,6 +32,13 @@ EDIT_POLL_DEPTH = int(os.getenv("EDIT_POLL_DEPTH", "20"))
 
 # Лимит Telegram на размер загружаемого файла
 MAX_TG_UPLOAD_BYTES = 49 * 1024 * 1024
+
+# Лимит подписи у медиасообщений Telegram — 1024 символа.
+# Держим запас, чтобы не поймать BadRequest.
+CAPTION_LIMIT = 1000
+
+# Московское время
+MSK = timezone(timedelta(hours=3))
 
 # Собираем группы из .env: перебираем все переменные вида VK_TOKEN_<ИМЯ>.
 # ИМЯ может быть любым: VIRTUAL, PETERSBURG, MOSCOW, 1, 2, 3...
@@ -107,6 +115,16 @@ async def tg_call(bot, func, **params):
 
 def esc(s):
     return html.escape(s or "")
+
+
+def fmt_ts(ts):
+    """Unix-время -> '29.12.2024 19:20' по МСК."""
+    if not ts:
+        return ""
+    try:
+        return datetime.fromtimestamp(int(ts), tz=MSK).strftime("%d.%m.%Y %H:%M")
+    except Exception:
+        return ""
 
 
 def get_group_name(vk, group_id):
@@ -187,7 +205,7 @@ def collect_media(vk, attachments):
     """Возвращает (фото, видео_с_прямой_ссылкой, прочее).
 
     Видео с прямой mp4-ссылкой едет в медиагруппу как InputMediaVideo;
-    если файла нет (только player) — уходит ссылкой в блок «Медиа и ссылки».
+    если файла нет (только player) — уходит ссылкой в блок ссылок.
     """
     photos, videos, other = [], [], []
     for att in attachments or []:
@@ -325,34 +343,72 @@ async def send_media(bot, chat_id, caption, items):
                 p.unlink(missing_ok=True)
 
 
-def _links_block(lines, is_comment, obj, other):
-    """Все ссылки — единым блоком в самом низу."""
-    lines.append("")
-    if is_comment:
-        post_link = f"https://vk.com/wall{obj['owner_id']}_{obj['post_id']}"
-        lines.append(f"🔗 Пост: {post_link}")
-        lines.append(f"💬 Комментарий: {post_link}?reply={obj['id']}")
-    elif obj.get("owner_id") and obj.get("id"):
-        lines.append(f"🔗 Пост: https://vk.com/wall{obj['owner_id']}_{obj['id']}")
-    if other:
-        lines.append("📎 Медиа и ссылки:")
-        lines += [f"• {esc(title)}{' — ' + url if url else ''}" for title, url in other]
+def build_wall_caption(vk, group_id, obj, is_comment=False, is_edit=False):
+    """Шапка в формате пользователя.
 
+    Строки:
+      1) Пост / Комментарий (+ пометка «обновлён»)
+      2) Группа: ...
+      3) Автор: ...
+      4) Фото: N | Видео: M (только если медиа есть)
+      5) Время: ... (изменено ...)
+    Дальше — текст и ссылки отдельными частями.
 
-def build_wall_caption(vk, group_id, obj, is_comment=False):
-    """Шапка для постов и комментариев: инфа сверху, ссылки внизу."""
+    Возвращает (header, body, photos, videos):
+      header  — шапка (короткая, всегда влезает в подпись);
+      body    — текст поста + ссылки (может быть длинным).
+    """
     group_name = get_group_name(vk, group_id)
     author = get_author(vk, obj.get("from_id"))
     photos, videos, other = collect_media(vk, obj.get("attachments"))
 
+    label = "Комментарий" if is_comment else "Пост"
+    if is_edit:
+        label += " (обновлён)"
+
+    lines = [label, f"Группа: {esc(group_name)}", f"Автор: {esc(author)}"]
+
+    # строка с медиа
+    media_bits = []
+    if photos:
+        media_bits.append(f"Фото: {len(photos)}")
+    if videos:
+        media_bits.append(f"Видео: {len(videos)}")
+    if media_bits:
+        lines.append(" | ".join(media_bits))
+
+    # строка времени
+    created = fmt_ts(obj.get("date"))
+    edited = fmt_ts(obj.get("edited")) if obj.get("edited") else ""
+    if is_comment and not created:
+        created = fmt_ts(obj.get("reply_date") or obj.get("date"))
+    time_line = f"Время: {created}" if created else "Время: —"
+    if edited:
+        time_line += f" (изменено {edited})"
+    lines.append(time_line)
+
+    header = "\n".join(lines)
+
+    # тело: текст поста + ссылки
+    body_parts = []
+    text = esc(obj.get("text") or "")
+    if text:
+        body_parts.append(text)
+
+    link_lines = []
     if is_comment:
-        lines = [f"💬 <b>Комментарий в группе {esc(group_name)}</b>",
-                 f"👤 Автор: {esc(author)}"]
-    else:
-        lines = [f"📢 <b>{esc(group_name)}</b>",
-                 f"👤 Автор: {esc(author)}"]
-    _links_block(lines, is_comment, obj, other)
-    return "\n".join(lines), photos, videos
+        post_link = f"https://vk.com/wall{obj['owner_id']}_{obj['post_id']}"
+        link_lines.append(f"🔗 Пост: {post_link}")
+        link_lines.append(f"💬 Комментарий: {post_link}?reply={obj['id']}")
+    elif obj.get("owner_id") and obj.get("id"):
+        link_lines.append(f"🔗 Пост: https://vk.com/wall{obj['owner_id']}_{obj['id']}")
+    for title, url in other:
+        link_lines.append(f"• {esc(title)}{' — ' + url if url else ''}")
+    if link_lines:
+        body_parts.append("\n".join(link_lines))
+
+    body = "\n\n".join(body_parts)
+    return header, body, photos, videos
 
 
 def build_message_caption(vk, group_id, msg):
@@ -367,38 +423,64 @@ def build_message_caption(vk, group_id, msg):
         f"👤 От: {esc(author)}",
         f"👤 Профиль: https://vk.com/id{from_id}",
     ]
-    _links_block(lines, is_comment=False, obj={}, other=other)
-    return "\n".join(lines), photos, videos
+    if photos or videos:
+        bits = []
+        if photos:
+            bits.append(f"Фото: {len(photos)}")
+        if videos:
+            bits.append(f"Видео: {len(videos)}")
+        lines.append(" | ".join(bits))
+    body_parts = []
+    if msg.get("text"):
+        body_parts.append(esc(msg["text"]))
+    link_lines = [f"• {esc(title)}{' — ' + url if url else ''}" for title, url in other]
+    if link_lines:
+        body_parts.append("\n".join(link_lines))
+    return "\n".join(lines), "\n\n".join(body_parts), photos, videos
 
 
-async def deliver(bot, chat_id, caption, photos, videos, text):
-    """Сначала медиа со всей информацией, потом текст."""
-    items = [("photo", u) for u in photos] + [("video", u) for u in videos]
-    if items:
-        await send_media(bot, chat_id, caption, items)
+async def deliver(bot, chat_id, header, body, photos, videos):
+    """Первое сообщение — шапка (+ медиа в подписи), текст и ссылки — следом.
+
+    Если шапка+текст влезают в лимит подписи (1000 симв.) — всё одним
+    сообщением. Если нет — в подписи только шапка, текст и ссылки уходят
+    следующим сообщением.
+    """
+    combined = header + ("\n\n" + body if body else "")
+    if len(combined) <= CAPTION_LIMIT:
+        # всё одним сообщением
+        if photos or videos:
+            items = [("photo", u) for u in photos] + [("video", u) for u in videos]
+            await send_media(bot, chat_id, combined, items)
+        else:
+            await send_text(bot, chat_id, combined)
+        return
+
+    # не влезает: подпись = только шапка, тело — следующим сообщением
+    if photos or videos:
+        items = [("photo", u) for u in photos] + [("video", u) for u in videos]
+        await send_media(bot, chat_id, header, items)
     else:
-        await send_text(bot, chat_id, caption)
-    if text:
-        await send_text(bot, chat_id, "📝 Текст:\n\n" + text)
+        await send_text(bot, chat_id, header)
+    if body:
+        await send_text(bot, chat_id, body)
 
 
-async def post_message(bot, chat_id, vk, group_id, obj):
-    caption, photos, videos = build_wall_caption(vk, group_id, obj, is_comment=False)
-    await deliver(bot, chat_id, caption, photos, videos, obj.get("text", ""))
+async def post_message(bot, chat_id, vk, group_id, obj, is_edit=False):
+    header, body, photos, videos = build_wall_caption(vk, group_id, obj, is_comment=False, is_edit=is_edit)
+    await deliver(bot, chat_id, header, body, photos, videos)
 
 
 async def comment_message(bot, chat_id, vk, group_id, obj, is_edit=False):
-    caption, photos, videos = build_wall_caption(vk, group_id, obj, is_comment=True)
-    if is_edit:
-        caption = "✏️ <b>Комментарий обновлён</b>\n\n" + caption
-    await deliver(bot, chat_id, caption, photos, videos, obj.get("text", ""))
+    header, body, photos, videos = build_wall_caption(vk, group_id, obj, is_comment=True, is_edit=is_edit)
+    await deliver(bot, chat_id, header, body, photos, videos)
 
 
 async def message_message(bot, chat_id, vk, group_id, obj):
     # В новых версиях API сообщение вложено в ключ "message"
     msg = obj.get("message", obj)
-    caption, photos, videos = build_message_caption(vk, group_id, msg)
-    await deliver(bot, chat_id, caption, photos, videos, msg.get("text", ""))
+    header, body, photos, videos = build_message_caption(vk, group_id, msg)
+    await deliver(bot, chat_id, header, body, photos, videos)
 
 
 async def user_event(bot, chat_id, vk, group_id, etype, obj):
@@ -409,14 +491,14 @@ async def user_event(bot, chat_id, vk, group_id, etype, obj):
     link = f"https://vk.com/id{user_id}"
 
     texts = {
-        "group_join": "👥 <b>Новый подписчик</b>",
-        "group_leave": "👋 <b>Подписчик вышел</b>",
-        "message_allow": "✅ <b>Разрешил сообщения</b>",
-        "message_deny": "🚫 <b>Запретил сообщения</b>",
+        "group_join": "👥 Подписчик добавился",
+        "group_leave": "👋 Подписчик вышел",
+        "message_allow": "✅ Разрешил сообщения",
+        "message_deny": "🚫 Запретил сообщения",
     }
-    head = texts.get(etype, "👤 <b>Событие</b>")
-    caption = f"{head} в группе {esc(group_name)}\n👤 {esc(author)}\n👤 Профиль: {link}"
-    await deliver(bot, chat_id, caption, [], [], "")
+    head = texts.get(etype, "👤 Событие")
+    caption = f"{head}\nГруппа: {esc(group_name)}\nАвтор: {esc(author)}\nПрофиль: {link}"
+    await deliver(bot, chat_id, caption, "", [], [])
 
 
 def event_fingerprint(event):
@@ -497,9 +579,7 @@ async def scan_group_edits(cfg, vk, group_id, announce):
         if changed and announce:
             bot = get_bot(cfg)
             try:
-                caption, photos, videos = build_wall_caption(vk, group_id, post, is_comment=False)
-                caption = "✏️ <b>Пост обновлён</b>\n\n" + caption
-                await deliver(bot, cfg["chat_id"], caption, photos, videos, post.get("text", ""))
+                await post_message(bot, cfg["chat_id"], vk, group_id, post, is_edit=True)
             except Exception:
                 traceback.print_exc()
 
