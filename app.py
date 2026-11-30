@@ -201,27 +201,43 @@ def _counts_line(photos, videos):
     return " | ".join(parts)
 
 
-def split_text(text, limit=4000):
-    parts = []
-    while len(text) > limit:
-        cut = limit
-        lt = text.rfind("<", 0, limit)
-        gt = text.rfind(">", 0, limit)
-        if lt > gt:
-            cut = lt
+def split_text(text, limit=TG_MSG_LIMIT):
+    # Цепочка сообщений: первый кусок заканчивается " >>>",
+    # каждый следующий начинается с ">>> " (и тоже заканчивается " >>>",
+    # если за ним есть ещё). Рез — по пробелу/переводу строки,
+    # html-сущности (&amp; и т.п.) не рвём.
+    if len(text) <= limit:
+        return [text]
+    cap = limit - 8  # запас под оба маркера
+    chunks = []
+    rest = text
+    while True:
+        if len(rest) <= cap:
+            chunks.append(rest)
+            break
+        cut = cap
+        amp = rest.rfind("&", 0, cap)
+        if amp != -1 and ";" not in rest[amp:cap]:
+            cut = amp
         else:
-            nl = text.rfind("\n", 0, limit)
-            sp = text.rfind(" ", 0, limit)
-            if nl < limit // 2 and sp < limit // 2:
-                cut = limit
+            nl = rest.rfind("\n", 0, cap)
+            sp = rest.rfind(" ", 0, cap)
+            if nl < cap // 2 and sp < cap // 2:
+                cut = cap
             elif nl > sp:
                 cut = nl
             else:
                 cut = sp
-        parts.append(text[:cut])
-        text = text[cut:].lstrip()
-    parts.append(text)
-    return parts
+        chunks.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    out = []
+    total = len(chunks)
+    for i, ch in enumerate(chunks):
+        s = ">>> " + ch if i > 0 else ch
+        if i < total - 1:
+            s += TRUNCATE_MARK
+        out.append(s)
+    return out
 
 
 async def send_text(bot, chat_id, text):
@@ -341,16 +357,11 @@ def collect_media(vk, attachments):
 
 
 def _fit_text(header, text):
-    # Одна посылка: шапка + текст. Если не влезает — начало текста и маркер >>>
+    # Шапка + текст одним куском; переполнение обрабатывает send_text (цепочка >>>)
     text = (text or "").strip()
     if not text:
         return header
-    budget = TG_MSG_LIMIT - TEXT_BUDGET_RESERVE - len(header) - 2
-    if budget <= 0:
-        return header + "\n\n" + TRUNCATE_MARK
-    if len(text) <= budget:
-        return header + "\n\n" + text
-    return header + "\n\n" + text[:budget].rstrip() + TRUNCATE_MARK
+    return header + "\n\n" + text
 
 
 def build_post_message(vk, group_id, obj):
@@ -499,8 +510,8 @@ def build_comment_message(vk, group_id, obj, action, cached=None):
     return _fit_text(header, text)
 
 
-async def comment_message(bot, chat_id, vk, group_id, obj, action):
-    await send_text(bot, chat_id, build_comment_message(vk, group_id, obj, action))
+async def comment_message(bot, chat_id, vk, group_id, obj, action, cached=None):
+    await send_text(bot, chat_id, build_comment_message(vk, group_id, obj, action, cached))
 
 
 async def message_message(bot, chat_id, vk, group_id, obj):
@@ -511,22 +522,27 @@ async def message_message(bot, chat_id, vk, group_id, obj):
     photos, videos, other = collect_media(vk, msg.get("attachments"))
 
     lines = [
-        "✉️ <b>Сообщение в группу</b>",
+        "✉️ Сообщение в группу",
         f"📢 Группа: {esc(group_name)}",
-        f"👤 От: {esc(author)}",
+        f"👤 Автор: {esc(author)}",
         f"🕐 Время: {fmt_time(msg.get('date'))}",
-        f"👤 Профиль: https://vk.com/id{from_id}",
     ]
-    _links_block(lines, {}, other)
-    caption = "\n".join(lines)
+    if other:
+        lines.append("📎 Медиа и ссылки:")
+        lines += [f"• {esc(title)}{' — ' + url if url else ''}" for title, url in other]
+    header = "\n".join(lines)
 
     items = [("photo", u) for u in photos] + [("video", u) for u in videos]
     if items:
-        await send_media(bot, chat_id, caption, items)
+        # Медиа пересылаем файлами, шапка — подписью к первому
+        await send_media(bot, chat_id, header, items)
+        text = esc((msg.get("text") or "").strip())
+        if text:
+            await send_text(bot, chat_id, text)
     else:
-        await send_text(bot, chat_id, caption)
-    if msg.get("text"):
-        await send_text(bot, chat_id, "📝 Текст:\n\n" + esc(msg["text"]))
+        text = esc((msg.get("text") or "").strip())
+        full = header + ("\n\n" + text if text else "")
+        await send_text(bot, chat_id, full)
 
 
 async def user_event(bot, chat_id, vk, group_id, etype, obj):
@@ -611,7 +627,7 @@ async def handle_event(cfg, event):
         cached = _comment_cache.get(key)
         if action == "restore" and cached is not None:
             _comment_cache.move_to_end(key)
-        await send_text(bot, chat_id, build_comment_message(vk, group_id, obj, action, cached))
+        await comment_message(bot, chat_id, vk, group_id, obj, action, cached)
     elif etype == "message_new":
         await message_message(bot, chat_id, vk, group_id, obj)
     elif etype in ("group_join", "group_leave", "message_allow", "message_deny"):
