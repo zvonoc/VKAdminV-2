@@ -24,9 +24,6 @@ load_dotenv()
 
 PORT = int(os.getenv("PORT", "80"))
 
-EDIT_POLL_SECONDS = int(os.getenv("EDIT_POLL_SECONDS", "300"))
-EDIT_POLL_DEPTH = int(os.getenv("EDIT_POLL_DEPTH", "20"))
-
 MAX_TG_UPLOAD_BYTES = 49 * 1024 * 1024
 TG_MSG_LIMIT = 4096
 TEXT_BUDGET_RESERVE = 96
@@ -62,7 +59,6 @@ for suffix in SUFFIXES:
 
 _vk_sessions = {}
 _group_names = {}
-_edit_cache = {}
 _seen_events = {}
 
 
@@ -247,12 +243,12 @@ async def send_media(bot, chat_id, caption, items):
             if len(downloaded) > 1:
                 media = []
                 for kind, p in downloaded:
+                    item_cls, field = (InputMediaPhoto, "media") if kind == "photo" else (InputMediaVideo, "media")
                     if kind == "photo":
-                        media.append(InputMediaPhoto(media=FSInputFile(p)))
+                        item = InputMediaPhoto(media=FSInputFile(p), caption=cap)
                     else:
-                        media.append(InputMediaVideo(media=FSInputFile(p)))
-                if cap:
-                    media[0].caption = cap
+                        item = InputMediaVideo(media=FSInputFile(p), caption=cap)
+                    media.append(item)
                 sent = await tg_call(bot, bot.send_media_group, chat_id=chat_id, media=media) is not None
 
             if not sent:
@@ -322,7 +318,7 @@ def collect_media(vk, attachments):
     return photos, videos, other
 
 
-def build_post_message(vk, group_id, obj, edited_ts=None):
+def build_post_message(vk, group_id, obj):
     post_id = obj.get("id")
     owner_id = obj.get("owner_id") or -abs(group_id)
     group_name = get_group_name(vk, group_id)
@@ -332,14 +328,9 @@ def build_post_message(vk, group_id, obj, edited_ts=None):
         f"🆔 Пост #{post_id}",
         f"📢 Группа: {esc(group_name)}",
         f"👤 Автор: {esc(author)}",
+        f"🕐 Время: {fmt_time(obj.get('date'))}",
+        f"🔗 Пост: https://vk.com/wall{owner_id}_{post_id}",
     ]
-
-    t = f"🕐 Время: {fmt_time(obj.get('date'))}"
-    if edited_ts:
-        t += f" (изменено {fmt_time(edited_ts)})"
-    lines.append(t)
-
-    lines.append(f"🔗 Пост: https://vk.com/wall{owner_id}_{post_id}")
 
     photos, videos = media_counts(obj.get("attachments"))
     parts = []
@@ -474,62 +465,6 @@ def is_duplicate(event):
     return False
 
 
-def sync_fetch_wall(vk, group_id, depth):
-    gid = abs(group_id)
-    try:
-        return vk.wall.get(owner_id=-gid, count=depth, filter="all").get("items", [])
-    except Exception as e:
-        print(f"[!] Ошибка wall.get для {group_id}: {e}")
-        return []
-
-
-def _post_state(post):
-    edited = post.get("edited") or 0
-    text_hash = hashlib.md5((post.get("text") or "").encode()).hexdigest()
-    return edited, text_hash
-
-
-async def scan_group_edits(cfg, vk, group_id, announce):
-    items = await asyncio.to_thread(sync_fetch_wall, vk, group_id, EDIT_POLL_DEPTH)
-    for post in items:
-        pid = post.get("id")
-        if not pid:
-            continue
-        key = (group_id, pid)
-        edited, th = _post_state(post)
-        prev = _edit_cache.get(key)
-        if prev is None:
-            _edit_cache[key] = {"edited": edited, "hash": th}
-            continue
-        changed = (edited and edited != prev["edited"]) or (not edited and th != prev["hash"])
-        _edit_cache[key].update(edited=edited, hash=th)
-        if changed and announce:
-            bot = get_bot(cfg)
-            try:
-                msg = build_post_message(vk, group_id, post, edited_ts=post.get("edited") or None)
-                await send_text(bot, cfg["chat_id"], msg)
-            except Exception:
-                traceback.print_exc()
-
-
-async def edit_poller():
-    for group_id, cfg in GROUPS.items():
-        try:
-            vk = get_vk(group_id)
-            await scan_group_edits(cfg, vk, group_id, announce=False)
-        except Exception:
-            traceback.print_exc()
-
-    while True:
-        await asyncio.sleep(EDIT_POLL_SECONDS)
-        for group_id, cfg in GROUPS.items():
-            try:
-                vk = get_vk(group_id)
-                await scan_group_edits(cfg, vk, group_id, announce=True)
-            except Exception:
-                traceback.print_exc()
-
-
 async def handle_event(cfg, event):
     group_id = event.get("group_id")
     etype = event.get("type")
@@ -590,9 +525,6 @@ async def main():
     print(f"[OK] Callback-сервер слушает порт {PORT}. Групп: {len(GROUPS)}")
     for gid, cfg in GROUPS.items():
         print(f"  {cfg['name']}: ВК {gid} -> бот ...{cfg['tg_token'][-6:]} -> чат {cfg['chat_id']}")
-    print(f"[OK] Опрос правок постов: каждые {EDIT_POLL_SECONDS} сек, глубина {EDIT_POLL_DEPTH}")
-
-    asyncio.create_task(edit_poller())
 
     await asyncio.Event().wait()
 
