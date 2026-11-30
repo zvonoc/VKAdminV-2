@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import html
+import itertools
 import json
 import os
 import tempfile
@@ -18,6 +19,7 @@ from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo
 from aiohttp import web
 
 load_dotenv()
@@ -28,6 +30,7 @@ MAX_TG_UPLOAD_BYTES = 49 * 1024 * 1024
 TG_MSG_LIMIT = 4096
 TEXT_BUDGET_RESERVE = 96
 TRUNCATE_MARK = " >>>"
+REPLY_PREFIX = ">>> "
 
 CACHE_MAX = 500
 
@@ -67,6 +70,13 @@ _seen_events = {}
 # Кэш комментариев: нужен, чтобы показать текст удалённого/восстановленного
 # комментария — VK присылает удаление без содержимого.
 _comment_cache = OrderedDict()
+
+# Карта reply: message_id в Telegram -> {"group_id", "peer_id"}.
+# По ней reply на уведомление о ЛС превращается в ответ в VK.
+_reply_map = OrderedDict()
+
+# Счётчик random_id для messages.send (защита от дублей отправки)
+_random_ids = itertools.count(int(time.time() * 1000) % 2**31)
 
 
 def get_vk(group_id):
@@ -201,52 +211,63 @@ def _counts_line(photos, videos):
     return " | ".join(parts)
 
 
-def split_text(text, limit=TG_MSG_LIMIT):
-    # Цепочка сообщений: первый кусок заканчивается " >>>",
-    # каждый следующий начинается с ">>> " (и тоже заканчивается " >>>",
-    # если за ним есть ещё). Рез — по пробелу/переводу строки,
-    # html-сущности (&amp; и т.п.) не рвём.
-    if len(text) <= limit:
-        return [text]
-    cap = limit - 8  # запас под оба маркера
-    chunks = []
-    rest = text
-    while True:
-        if len(rest) <= cap:
-            chunks.append(rest)
-            break
-        cut = cap
-        amp = rest.rfind("&", 0, cap)
-        if amp != -1 and ";" not in rest[amp:cap]:
-            cut = amp
+def _chunk(text, limit):
+    # Режет текст на куски не длиннее limit: по пробелу/переводу строки.
+    # Разделитель остаётся в куске — на стыках ничего не теряется.
+    parts = []
+    while len(text) > limit:
+        cut = limit
+        lt = text.rfind("<", 0, limit)
+        gt = text.rfind(">", 0, limit)
+        if lt > gt:
+            cut = lt
         else:
-            nl = rest.rfind("\n", 0, cap)
-            sp = rest.rfind(" ", 0, cap)
-            if nl < cap // 2 and sp < cap // 2:
-                cut = cap
+            nl = text.rfind("\n", 0, limit)
+            sp = text.rfind(" ", 0, limit)
+            if nl < limit // 2 and sp < limit // 2:
+                cut = limit
             elif nl > sp:
                 cut = nl
             else:
                 cut = sp
-        chunks.append(rest[:cut].rstrip())
-        rest = rest[cut:].lstrip()
-    out = []
-    total = len(chunks)
-    for i, ch in enumerate(chunks):
-        s = ">>> " + ch if i > 0 else ch
-        if i < total - 1:
-            s += TRUNCATE_MARK
-        out.append(s)
-    return out
+        if cut < limit and text[cut] in (" ", "\n"):
+            cut += 1
+        parts.append(text[:cut])
+        text = text[cut:]
+    if text:
+        parts.append(text)
+    return parts
+
+
+def fit_chain(text, first_limit=TG_MSG_LIMIT - TEXT_BUDGET_RESERVE):
+    # Цепочка сообщений: не последнее заканчивается на " >>>",
+    # каждое продолжение начинается с ">>> ".
+    text = (text or "").strip()
+    cont_limit = first_limit - len(REPLY_PREFIX)
+    if len(text) <= first_limit:
+        return [text] if text else []
+    head_chunks = _chunk(text, first_limit)
+    parts = [head_chunks[0] + TRUNCATE_MARK]
+    rest = "".join(head_chunks[1:])
+    if rest:
+        subs = _chunk(rest, cont_limit)
+        for i, c in enumerate(subs):
+            body = REPLY_PREFIX + c
+            if i < len(subs) - 1:
+                body += TRUNCATE_MARK
+            parts.append(body)
+    return parts
 
 
 async def send_text(bot, chat_id, text):
-    for part in split_text(text):
+    # Универсальный отправщик текста цепочкой ">>>"
+    for part in fit_chain(text):
         await tg_call(bot, bot.send_message, chat_id=chat_id, text=part)
 
 
 async def send_media(bot, chat_id, caption, items):
-    # Используется только для личных сообщений группы
+    # Пересылает фото/видео файлами; возвращает id отправленных сообщений
+    sent_ids = []
     async with aiohttp.ClientSession() as session:
         for start in range(0, len(items), 10):
             chunk = items[start:start + 10]
@@ -285,36 +306,43 @@ async def send_media(bot, chat_id, caption, items):
                     else:
                         item = InputMediaVideo(media=FSInputFile(p), caption=cap)
                     media.append(item)
-                sent = await tg_call(bot, bot.send_media_group, chat_id=chat_id, media=media) is not None
+                res = await tg_call(bot, bot.send_media_group, chat_id=chat_id, media=media)
+                if res:
+                    sent_ids += [m.message_id for m in res]
+                sent = res is not None
 
             if not sent:
                 if len(downloaded) == 1:
                     kind, p = downloaded[0]
                     if kind == "photo":
-                        await tg_call(bot, bot.send_photo, chat_id=chat_id,
-                                      photo=FSInputFile(p), caption=cap)
+                        res = await tg_call(bot, bot.send_photo, chat_id=chat_id,
+                                            photo=FSInputFile(p), caption=cap)
                     else:
-                        await tg_call(bot, bot.send_video, chat_id=chat_id,
-                                      video=FSInputFile(p), caption=cap,
-                                      supports_streaming=True)
+                        res = await tg_call(bot, bot.send_video, chat_id=chat_id,
+                                            video=FSInputFile(p), caption=cap,
+                                            supports_streaming=True)
+                    if res:
+                        sent_ids.append(res.message_id)
                 else:
                     print("[!] Медиагруппа не отправилась, шлю по одному")
                     for j, (kind, p) in enumerate(downloaded):
                         c = cap if j == 0 else None
                         if kind == "photo":
-                            await tg_call(bot, bot.send_photo, chat_id=chat_id,
-                                          photo=FSInputFile(p), caption=c)
+                            res = await tg_call(bot, bot.send_photo, chat_id=chat_id,
+                                                photo=FSInputFile(p), caption=c)
                         else:
-                            await tg_call(bot, bot.send_video, chat_id=chat_id,
-                                          video=FSInputFile(p), caption=c,
-                                          supports_streaming=True)
+                            res = await tg_call(bot, bot.send_video, chat_id=chat_id,
+                                                video=FSInputFile(p), caption=c,
+                                                supports_streaming=True)
+                        if res:
+                            sent_ids.append(res.message_id)
 
             for _, p in downloaded:
                 p.unlink(missing_ok=True)
+    return sent_ids
 
 
 def _links_block(lines, obj, other):
-    # Блок ссылок для личных сообщений; для событий стены post_id обычно отсутствует
     lines.append("")
     if obj.get("post_id") is not None and obj.get("id") is not None:
         post_link = f"https://vk.com/wall{obj['owner_id']}_{obj['post_id']}"
@@ -356,14 +384,6 @@ def collect_media(vk, attachments):
     return photos, videos, other
 
 
-def _fit_text(header, text):
-    # Шапка + текст одним куском; переполнение обрабатывает send_text (цепочка >>>)
-    text = (text or "").strip()
-    if not text:
-        return header
-    return header + "\n\n" + text
-
-
 def build_post_message(vk, group_id, obj):
     post_id = obj.get("id")
     owner_id = obj.get("owner_id") or -abs(group_id)
@@ -397,11 +417,11 @@ def build_post_message(vk, group_id, obj):
             block += "\n\n" + rtext
         body = (body + "\n\n" + block).strip() if body else block
 
-    return _fit_text(header, body)
+    return header + "\n\n" + body if body else header
 
 
 async def post_message(bot, chat_id, vk, group_id, obj):
-    # Пост уходит одним текстовым сообщением, медиа не пересылаем
+    # Пост уходит одним текстом (с цепочкой >>>, если длинный), медиа не пересылаем
     await send_text(bot, chat_id, build_post_message(vk, group_id, obj))
 
 
@@ -507,18 +527,31 @@ def build_comment_message(vk, group_id, obj, action, cached=None):
             text = esc(raw).strip() or "Текст неизвестен."
 
     header = "\n".join(lines)
-    return _fit_text(header, text)
+    return header + "\n\n" + text if text else header
 
 
-async def comment_message(bot, chat_id, vk, group_id, obj, action, cached=None):
-    await send_text(bot, chat_id, build_comment_message(vk, group_id, obj, action, cached))
+async def comment_message(bot, chat_id, vk, group_id, obj, action):
+    await send_text(bot, chat_id, build_comment_message(vk, group_id, obj, action))
+
+
+def vk_send_text(vk, peer_id, text):
+    # Отправка от имени сообщества; длинный текст — несколькими сообщениями
+    text = (text or "").strip()
+    if not text:
+        return
+    for part in _chunk(text, 4000):
+        vk.messages.send(
+            peer_id=peer_id,
+            message=part,
+            random_id=next(_random_ids),
+        )
 
 
 async def message_message(bot, chat_id, vk, group_id, obj):
     msg = obj.get("message", obj)
+    peer_id = msg.get("peer_id") or msg.get("from_id")
+    author = get_author(vk, msg.get("from_id"))
     group_name = get_group_name(vk, group_id)
-    from_id = msg.get("from_id")
-    author = get_author(vk, from_id)
     photos, videos, other = collect_media(vk, msg.get("attachments"))
 
     lines = [
@@ -528,21 +561,98 @@ async def message_message(bot, chat_id, vk, group_id, obj):
         f"🕐 Время: {fmt_time(msg.get('date'))}",
     ]
     if other:
+        lines.append("")
         lines.append("📎 Медиа и ссылки:")
         lines += [f"• {esc(title)}{' — ' + url if url else ''}" for title, url in other]
     header = "\n".join(lines)
 
-    items = [("photo", u) for u in photos] + [("video", u) for u in videos]
-    if items:
-        # Медиа пересылаем файлами, шапка — подписью к первому
-        await send_media(bot, chat_id, header, items)
-        text = esc((msg.get("text") or "").strip())
+    text = esc((msg.get("text") or "").strip())
+    sent_ids = []
+
+    if photos or videos:
+        items = [("photo", u) for u in photos] + [("video", u) for u in videos]
+        sent_ids += await send_media(bot, chat_id, header, items)
         if text:
-            await send_text(bot, chat_id, text)
+            for part in fit_chain(text):
+                m = await tg_call(bot, bot.send_message, chat_id=chat_id, text=part)
+                if m:
+                    sent_ids.append(m.message_id)
+    elif text:
+        for part in fit_chain(header + "\n\n" + text):
+            m = await tg_call(bot, bot.send_message, chat_id=chat_id, text=part)
+            if m:
+                sent_ids.append(m.message_id)
     else:
-        text = esc((msg.get("text") or "").strip())
-        full = header + ("\n\n" + text if text else "")
-        await send_text(bot, chat_id, full)
+        m = await tg_call(bot, bot.send_message, chat_id=chat_id, text=header)
+        if m:
+            sent_ids.append(m.message_id)
+
+    # Запоминаем все сообщения уведомления: reply на любое из них = ответ в VK
+    for mid in sent_ids:
+        _reply_map[mid] = {"group_id": group_id, "peer_id": peer_id}
+    while len(_reply_map) > CACHE_MAX:
+        _reply_map.popitem(last=False)
+
+
+async def handle_tg_reply(cfg, msg):
+    info = _reply_map.get(msg.reply_to_message.message_id)
+    if info is None:
+        return  # это не уведомление о ЛС (пост/комментарий) — игнорируем
+
+    bot = get_bot(cfg)
+    text = (msg.text or "").strip()
+    if not text:
+        await tg_call(bot, bot.send_message, chat_id=cfg["chat_id"],
+                      reply_to_message_id=msg.message_id,
+                      text="⚠️ Отправить в VK можно только текстом.")
+        return
+
+    try:
+        vk = get_vk(info["group_id"])
+        vk_send_text(vk, info["peer_id"], text)
+        await tg_call(bot, bot.send_message, chat_id=cfg["chat_id"],
+                      reply_to_message_id=msg.message_id,
+                      text="✅ Отправлено в VK")
+    except Exception as e:
+        traceback.print_exc()
+        await tg_call(bot, bot.send_message, chat_id=cfg["chat_id"],
+                      reply_to_message_id=msg.message_id,
+                      text=f"⚠️ Не отправилось: {esc(str(e))}")
+
+
+async def reply_watcher(cfg):
+    # Long polling Telegram: ловим reply на уведомления о ЛС
+    bot = get_bot(cfg)
+    offset = None
+    first = True
+    print(f"[OK] Слежу за ответами в Telegram: чат {cfg['chat_id']} "
+          f"(бот ...{cfg['tg_token'][-6:]})")
+    while True:
+        try:
+            updates = await bot.get_updates(offset=offset, timeout=25,
+                                            allowed_updates=["message"])
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after)
+            continue
+        except Exception as e:
+            print("Ошибка Telegram polling:", e)
+            await asyncio.sleep(5)
+            continue
+        if not updates:
+            continue
+        offset = updates[-1].update_id + 1
+        if first:
+            # Накопившиеся до старта апдейты не обрабатываем
+            first = False
+            continue
+        for upd in updates:
+            msg = upd.message
+            if not msg or not msg.reply_to_message or not msg.text:
+                continue
+            try:
+                await handle_tg_reply(cfg, msg)
+            except Exception:
+                traceback.print_exc()
 
 
 async def user_event(bot, chat_id, vk, group_id, etype, obj):
@@ -627,7 +737,7 @@ async def handle_event(cfg, event):
         cached = _comment_cache.get(key)
         if action == "restore" and cached is not None:
             _comment_cache.move_to_end(key)
-        await comment_message(bot, chat_id, vk, group_id, obj, action, cached)
+        await send_text(bot, chat_id, build_comment_message(vk, group_id, obj, action, cached))
     elif etype == "message_new":
         await message_message(bot, chat_id, vk, group_id, obj)
     elif etype in ("group_join", "group_leave", "message_allow", "message_deny"):
@@ -674,11 +784,13 @@ async def main():
     print(f"[OK] Callback-сервер слушает порт {PORT}. Групп: {len(GROUPS)}")
     for gid, cfg in GROUPS.items():
         print(f"  {cfg['name']}: ВК {gid} -> бот ...{cfg['tg_token'][-6:]} -> чат {cfg['chat_id']}")
+        asyncio.create_task(reply_watcher(cfg))
 
     await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
