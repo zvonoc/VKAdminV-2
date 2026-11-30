@@ -4,8 +4,8 @@ import html
 import json
 import os
 import tempfile
-import time
 import traceback
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -17,7 +17,6 @@ from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo
 from aiohttp import web
 
 load_dotenv()
@@ -27,6 +26,9 @@ PORT = int(os.getenv("PORT", "80"))
 MAX_TG_UPLOAD_BYTES = 49 * 1024 * 1024
 TG_MSG_LIMIT = 4096
 TEXT_BUDGET_RESERVE = 96
+TRUNCATE_MARK = " >>>"
+
+CACHE_MAX = 500
 
 MSK = timezone(timedelta(hours=3))
 
@@ -60,6 +62,10 @@ for suffix in SUFFIXES:
 _vk_sessions = {}
 _group_names = {}
 _seen_events = {}
+
+# Кэш комментариев: нужен, чтобы показать текст удалённого/восстановленного
+# комментария — VK присылает удаление без содержимого.
+_comment_cache = OrderedDict()
 
 
 def get_vk(group_id):
@@ -180,6 +186,20 @@ def media_counts(attachments):
     return photos, videos
 
 
+def _media_line(attachments):
+    photos, videos = media_counts(attachments)
+    return _counts_line(photos, videos)
+
+
+def _counts_line(photos, videos):
+    parts = []
+    if photos:
+        parts.append(f"📷 Фото: {photos}")
+    if videos:
+        parts.append(f"🎬 Видео: {videos}")
+    return " | ".join(parts)
+
+
 def split_text(text, limit=4000):
     parts = []
     while len(text) > limit:
@@ -209,7 +229,7 @@ async def send_text(bot, chat_id, text):
 
 
 async def send_media(bot, chat_id, caption, items):
-    # Используется только для комментариев и личных сообщений; посты медиа не пересылают
+    # Используется только для личных сообщений группы
     async with aiohttp.ClientSession() as session:
         for start in range(0, len(items), 10):
             chunk = items[start:start + 10]
@@ -243,7 +263,6 @@ async def send_media(bot, chat_id, caption, items):
             if len(downloaded) > 1:
                 media = []
                 for kind, p in downloaded:
-                    item_cls, field = (InputMediaPhoto, "media") if kind == "photo" else (InputMediaVideo, "media")
                     if kind == "photo":
                         item = InputMediaPhoto(media=FSInputFile(p), caption=cap)
                     else:
@@ -278,10 +297,12 @@ async def send_media(bot, chat_id, caption, items):
 
 
 def _links_block(lines, obj, other):
+    # Блок ссылок для личных сообщений; для событий стены post_id обычно отсутствует
     lines.append("")
-    post_link = f"https://vk.com/wall{obj['owner_id']}_{obj['post_id']}"
-    lines.append(f"🔗 Пост: {post_link}")
-    lines.append(f"💬 Комментарий: {post_link}?reply={obj['id']}")
+    if obj.get("post_id") is not None and obj.get("id") is not None:
+        post_link = f"https://vk.com/wall{obj['owner_id']}_{obj['post_id']}"
+        lines.append(f"🔗 Пост: {post_link}")
+        lines.append(f"💬 Комментарий: {post_link}?reply={obj['id']}")
     if other:
         lines.append("📎 Медиа и ссылки:")
         lines += [f"• {esc(title)}{' — ' + url if url else ''}" for title, url in other]
@@ -318,39 +339,53 @@ def collect_media(vk, attachments):
     return photos, videos, other
 
 
+def _fit_text(header, text):
+    # Одна посылка: шапка + текст. Если не влезает — начало текста и маркер >>>
+    text = (text or "").strip()
+    if not text:
+        return header
+    budget = TG_MSG_LIMIT - TEXT_BUDGET_RESERVE - len(header) - 2
+    if budget <= 0:
+        return header + "\n\n" + TRUNCATE_MARK
+    if len(text) <= budget:
+        return header + "\n\n" + text
+    return header + "\n\n" + text[:budget].rstrip() + TRUNCATE_MARK
+
+
 def build_post_message(vk, group_id, obj):
     post_id = obj.get("id")
     owner_id = obj.get("owner_id") or -abs(group_id)
-    group_name = get_group_name(vk, group_id)
-    author = get_author(vk, obj.get("from_id"))
+    group_name = esc(get_group_name(vk, group_id))
+    author = esc(get_author(vk, obj.get("from_id")))
 
     lines = [
         f"🆔 Пост #{post_id}",
-        f"📢 Группа: {esc(group_name)}",
-        f"👤 Автор: {esc(author)}",
+        f"📢 Группа: {group_name}",
+        f"👤 Автор: {author}",
         f"🕐 Время: {fmt_time(obj.get('date'))}",
         f"🔗 Пост: https://vk.com/wall{owner_id}_{post_id}",
     ]
 
-    photos, videos = media_counts(obj.get("attachments"))
-    parts = []
-    if photos:
-        parts.append(f"📷 Фото: {photos}")
-    if videos:
-        parts.append(f"🎬 Видео: {videos}")
-    if parts:
-        lines.append(" | ".join(parts))
+    mline = _media_line(obj.get("attachments"))
+    if mline:
+        lines.append(mline)
 
     header = "\n".join(lines)
 
-    text = (obj.get("text") or "").strip()
-    if not text:
-        return header
+    body = esc((obj.get("text") or "").strip())
 
-    budget = TG_MSG_LIMIT - TEXT_BUDGET_RESERVE - len(header) - 2
-    if len(text) <= budget:
-        return header + "\n\n" + text
-    return header + "\n\n" + text[:budget].rstrip() + "..."
+    copy = (obj.get("copy_history") or [None])[-1]
+    if copy:
+        src_owner = copy.get("owner_id") or copy.get("from_id") or 0
+        src_id = copy.get("id")
+        src_author = esc(get_author(vk, copy.get("from_id") or copy.get("owner_id")))
+        block = f"🔁 Пересланный пост от {src_author}\n🔗 https://vk.com/wall{src_owner}_{src_id}"
+        rtext = esc((copy.get("text") or "").strip())
+        if rtext:
+            block += "\n\n" + rtext
+        body = (body + "\n\n" + block).strip() if body else block
+
+    return _fit_text(header, body)
 
 
 async def post_message(bot, chat_id, vk, group_id, obj):
@@ -358,28 +393,113 @@ async def post_message(bot, chat_id, vk, group_id, obj):
     await send_text(bot, chat_id, build_post_message(vk, group_id, obj))
 
 
-async def comment_message(bot, chat_id, vk, group_id, obj, is_edit=False):
-    group_name = get_group_name(vk, group_id)
-    author = get_author(vk, obj.get("from_id"))
-    photos, videos, other = collect_media(vk, obj.get("attachments"))
+def cache_comment(obj, group_id):
+    key = (obj.get("owner_id"), obj.get("id"))
+    photos, videos = media_counts(obj.get("attachments"))
+    _comment_cache[key] = {
+        "from_id": obj.get("from_id"),
+        "date": obj.get("date"),
+        "text": (obj.get("text") or "").strip(),
+        "post_id": obj.get("post_id"),
+        "owner_id": obj.get("owner_id") if obj.get("owner_id") is not None else -abs(group_id),
+        "photos": photos,
+        "videos": videos,
+    }
+    while len(_comment_cache) > CACHE_MAX:
+        _comment_cache.popitem(last=False)
 
-    head = "💬 <b>Комментарий обновлён</b>" if is_edit else "💬 <b>Комментарий</b>"
-    lines = [
-        head,
-        f"📢 Группа: {esc(group_name)}",
-        f"👤 Автор: {esc(author)}",
-        f"🕐 Время: {fmt_time(obj.get('date'))}",
-    ]
-    _links_block(lines, obj, other)
-    caption = "\n".join(lines)
 
-    items = [("photo", u) for u in photos] + [("video", u) for u in videos]
-    if items:
-        await send_media(bot, chat_id, caption, items)
+def deleter_label(vk, deleter_id, author_id):
+    if not deleter_id:
+        return None
+    if author_id and deleter_id == author_id:
+        return "сам автор"
+    return esc(get_author(vk, deleter_id))
+
+
+def build_comment_message(vk, group_id, obj, action, cached=None):
+    # action: new | edit | delete | restore
+    comment_id = obj.get("id")
+
+    post_owner = obj.get("owner_id")
+    if post_owner is None and cached:
+        post_owner = cached.get("owner_id")
+    if post_owner is None:
+        post_owner = -abs(group_id)
+
+    post_id = obj.get("post_id")
+    if post_id is None and cached:
+        post_id = cached.get("post_id")
+
+    post_link = f"https://vk.com/wall{post_owner}_{post_id}" if post_id is not None else None
+    comment_link = f"{post_link}?reply={comment_id}" if post_link and comment_id is not None else None
+
+    from_id = obj.get("from_id")
+    if from_id is None and cached:
+        from_id = cached.get("from_id")
+
+    group_name = esc(get_group_name(vk, group_id))
+    author = esc(get_author(vk, from_id)) if from_id else "неизвестен"
+
+    if action in ("new", "edit"):
+        first = f"💬 Комментарий #{comment_id}"
+        date = obj.get("date")
+        edited = obj.get("edited") if action == "edit" else None
     else:
-        await send_text(bot, chat_id, caption)
-    if obj.get("text"):
-        await send_text(bot, chat_id, "📝 Текст:\n\n" + obj["text"])
+        verb = "удалён" if action == "delete" else "восстановлен"
+        icon = "🗑" if action == "delete" else "♻️"
+        first = f"{icon} Комментарий #{comment_id} {verb}"
+        date = (cached or {}).get("date")
+
+    lines = [first]
+    if post_id is not None:
+        lines.append(f"🆔 Пост #{post_id}")
+    lines.append(f"📢 Группа: {group_name}")
+    lines.append(f"👤 Автор: {author}")
+
+    if action == "edit":
+        t = fmt_time(date)
+        if edited:
+            t += f" (изменено {fmt_time(edited)})"
+        lines.append(f"🕐 Время: {t}")
+    elif date:
+        lines.append(f"🕐 Время: {fmt_time(date)}")
+
+    if post_link:
+        lines.append(f"🔗 Пост: {post_link}")
+    if comment_link:
+        lines.append(f"💬 Комментарий: {comment_link}")
+
+    if action == "delete":
+        label = deleter_label(vk, obj.get("deleter_id"), from_id)
+        if label:
+            lines.append(f"🗑 Удалил: {label}")
+
+    if action in ("new", "edit"):
+        mline = _media_line(obj.get("attachments"))
+        if mline:
+            lines.append(mline)
+        text = esc((obj.get("text") or "").strip())
+    else:
+        if action == "restore" and cached:
+            mline = _counts_line(cached.get("photos", 0), cached.get("videos", 0))
+            if mline:
+                lines.append(mline)
+        if action == "delete":
+            text = (cached or {}).get("text", "")
+            text = esc(text).strip() if cached else ""
+            if not text:
+                text = "Текст неизвестен — комментария не было в кэше."
+        else:
+            raw = (cached or {}).get("text") or (obj.get("text") or "")
+            text = esc(raw).strip() or "Текст неизвестен."
+
+    header = "\n".join(lines)
+    return _fit_text(header, text)
+
+
+async def comment_message(bot, chat_id, vk, group_id, obj, action):
+    await send_text(bot, chat_id, build_comment_message(vk, group_id, obj, action))
 
 
 async def message_message(bot, chat_id, vk, group_id, obj):
@@ -405,7 +525,7 @@ async def message_message(bot, chat_id, vk, group_id, obj):
     else:
         await send_text(bot, chat_id, caption)
     if msg.get("text"):
-        await send_text(bot, chat_id, "📝 Текст:\n\n" + msg["text"])
+        await send_text(bot, chat_id, "📝 Текст:\n\n" + esc(msg["text"]))
 
 
 async def user_event(bot, chat_id, vk, group_id, etype, obj):
@@ -433,10 +553,15 @@ def event_fingerprint(event):
         if obj.get("owner_id") is None or obj.get("id") is None:
             return None
         payload["o"] = f"{obj.get('owner_id')}_{obj.get('id')}"
-    elif etype in ("wall_reply_new", "wall_reply_edit"):
+    elif etype in ("wall_reply_new", "wall_reply_edit", "wall_reply_delete", "wall_reply_restore"):
         if obj.get("owner_id") is None or obj.get("id") is None:
             return None
-        payload["o"] = f"{obj.get('owner_id')}_{obj.get('id')}"
+        # Для правок добавляем время правки: два разных edit по одному комментарию
+        # не должны склеиваться в дубль
+        if etype == "wall_reply_edit" and obj.get("edited"):
+            payload["o"] = f"{obj.get('owner_id')}_{obj.get('id')}_{obj.get('edited')}"
+        else:
+            payload["o"] = f"{obj.get('owner_id')}_{obj.get('id')}"
     elif etype == "message_new":
         m = obj.get("message", obj)
         payload["o"] = m.get("id") or m.get("random_id") or f"{m.get('from_id')}_{m.get('date')}"
@@ -475,10 +600,17 @@ async def handle_event(cfg, event):
 
     if etype == "wall_post_new":
         await post_message(bot, chat_id, vk, group_id, obj)
-    elif etype == "wall_reply_new":
-        await comment_message(bot, chat_id, vk, obj.get("owner_id", group_id), obj)
-    elif etype == "wall_reply_edit":
-        await comment_message(bot, chat_id, vk, obj.get("owner_id", group_id), obj, is_edit=True)
+    elif etype in ("wall_reply_new", "wall_reply_edit"):
+        action = "edit" if etype == "wall_reply_edit" else "new"
+        await comment_message(bot, chat_id, vk, group_id, obj, action)
+        cache_comment(obj, group_id)
+    elif etype in ("wall_reply_delete", "wall_reply_restore"):
+        action = "delete" if etype == "wall_reply_delete" else "restore"
+        key = (obj.get("owner_id"), obj.get("id"))
+        cached = _comment_cache.get(key)
+        if action == "restore" and cached is not None:
+            _comment_cache.move_to_end(key)
+        await send_text(bot, chat_id, build_comment_message(vk, group_id, obj, action, cached))
     elif etype == "message_new":
         await message_message(bot, chat_id, vk, group_id, obj)
     elif etype in ("group_join", "group_leave", "message_allow", "message_deny"):
